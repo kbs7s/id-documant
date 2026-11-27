@@ -70,6 +70,9 @@ label{user-select:none}
 .saveind.dirty{background:var(--warn-soft);color:#92400e}
 .saveind.saving{background:#e8f3ff;color:#1e40af}
 .saveind .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.netind{font-size:11.5px;padding:2px 8px;border-radius:10px;white-space:nowrap;background:#eef2ff;color:#3730a3;cursor:help}
+.netind.off{background:#fde8e8;color:#991b1b}
+.netind.ready{background:var(--success-soft);color:#166534}
 .toolbar{display:flex;align-items:center;gap:4px;padding:5px 8px;background:#fff;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .toolbar .grp{display:flex;align-items:center;gap:3px}
 .toolbar select{min-height:28px}
@@ -288,6 +291,7 @@ label{user-select:none}
     </nav>
     <span class="grow"></span>
     <span class="projname" id="projName" title="اسم المشروع"></span>
+    <span class="netind" id="netInd" title="حالة العمل دون إنترنت">…</span>
     <span class="saveind" id="saveInd"><span class="dot"></span><span id="saveIndText">محفوظ</span></span>
     <label class="chk small" title="حفظ تلقائي في المتصفح"><input type="checkbox" id="autoSaveChk" checked> حفظ تلقائي</label>
   </header>
@@ -748,6 +752,16 @@ label{user-select:none}
         <button class="btn" id="bkPersist">طلب تخزين دائم</button>
         <button class="btn" id="bkCleanup">🧽 تنظيف الصور غير المستخدمة</button>
       </div>
+      <h4 style="margin:14px 0 6px">الحفظ التلقائي في مجلد على الجهاز</h4>
+      <div class="note small" id="fsNote">اختر مجلداً على جهازك (مثل «المستندات/الهويات») لتُحفظ فيه نسخة كاملة من بياناتك تلقائياً بعد كل تعديل، كملف <b>iraqi-id-studio-data.json</b>. هذا يحمي بياناتك حتى لو تم مسح بيانات المتصفح.</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" id="fsPick">📁 اختيار مجلد للحفظ التلقائي</button>
+        <button class="btn hidden" id="fsResume">▶ إعادة تفعيل الحفظ في المجلد</button>
+        <button class="btn hidden" id="fsNow">💾 حفظ الآن في المجلد</button>
+        <button class="btn hidden" id="fsLoad">📂 تحميل البيانات من المجلد</button>
+        <button class="btn danger hidden" id="fsStop">إيقاف</button>
+      </div>
+      <p class="small" id="fsStatus" style="margin:6px 0 0"></p>
       <h4 style="margin:14px 0 6px">تصدير</h4>
       <div class="row">
         <button class="btn primary" id="bkExportAll">⬇ تصدير نسخة كاملة (كل البيانات)</button>
@@ -2979,6 +2993,7 @@ const ProjectManager = {
       await DB.put('projects', JSON.parse(JSON.stringify(p)));
       const meta = (await DB.get('meta', 'app')) || { key: 'app' }; meta.lastProjectId = p.id; meta.prefs = { autosave: $('#autoSaveChk').checked }; await DB.put('meta', meta);
       App.dirty = false; App.setSaveState('saved'); if (!silent) UI.toast('تم حفظ المشروع', 'success');
+      LocalFolder.schedule();
     } catch (e) { App.setSaveState('dirty'); }
   },
   autosave: debounce(() => { if ($('#autoSaveChk').checked && App.dirty) ProjectManager.save(true); }, 700),
@@ -3033,7 +3048,7 @@ const ProjectManager = {
 
 const BackupManager = {
   blobToDataURL(b) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); }); },
-  async open() { UI.open('mBackup'); this.info(); },
+  async open() { UI.open('mBackup'); this.info(); LocalFolder.ui(); },
   async info() {
     const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate().catch(() => null) : null;
     const pers = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted().catch(() => null) : null;
@@ -3045,19 +3060,23 @@ const BackupManager = {
       <b>نوع التخزين:</b><span>${DB.mem ? '⚠ ذاكرة مؤقتة فقط (IndexedDB غير متاح)' : 'IndexedDB محلي'}</span>`;
     $('#bkLast').textContent = meta.lastBackup ? 'آخر نسخة احتياطية: ' + fmtDate(meta.lastBackup) : 'لم يتم تصدير نسخة احتياطية بعد.';
   },
-  async exportData(kind, projectId) {
-    UI.busy(true, 'جارٍ تجهيز النسخة الاحتياطية...');
-    try {
-      if (kind !== 'project' || projectId === App.project.id) await ProjectManager.save(true);
+  async build(kind, projectId, progress = true) {
       const out = { format: 'IraqiIDDocumentsStudioBackup', version: 1, kind, created: new Date().toISOString(), projects: [], archive: [], photoArchive: [], templates: [], photoPresets: [], images: [] };
       if (kind === 'project') out.projects = [await DB.get('projects', projectId || App.project.id)];
       else { out.projects = await DB.all('projects'); out.archive = await DB.all('archive'); out.photoArchive = await DB.all('photoArchive'); out.templates = await DB.all('templates'); out.photoPresets = await DB.all('photoPresets'); }
       const ids = new Set(); out.projects.forEach(p => projectImageIds(p).forEach(i => ids.add(i)));
       out.archive.forEach(r => ['front', 'back'].forEach(s => { if (r[s]) { ids.add(r[s].orig); ids.add(r[s].edited); } }));
       out.photoArchive.forEach(r => { if (r.img) { ids.add(r.img.orig); ids.add(r.img.edited); } });
-      let n = 0; for (const id of ids) { if (!id) continue; const rec = await DB.get('images', id); if (!rec) continue; n++; if (n % 5 === 0) UI.busy(true, `جارٍ تجهيز النسخة الاحتياطية... (${n}/${ids.size})`);
+      let n = 0; for (const id of ids) { if (!id) continue; const rec = await DB.get('images', id); if (!rec) continue; n++; if (progress && n % 5 === 0) UI.busy(true, `جارٍ تجهيز النسخة الاحتياطية... (${n}/${ids.size})`);
         out.images.push({ id: rec.id, w: rec.w, h: rec.h, type: rec.type, created: rec.created, data: await this.blobToDataURL(rec.blob) }); }
       const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+      return { out, blob };
+  },
+  async exportData(kind, projectId) {
+    UI.busy(true, 'جارٍ تجهيز النسخة الاحتياطية...');
+    try {
+      if (kind !== 'project' || projectId === App.project.id) await ProjectManager.save(true);
+      const { out, blob } = await this.build(kind, projectId);
       const name = kind === 'project' ? `backup_project_${(out.projects[0].name || 'project').replace(/[\\/:*?"<>|\s]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.json` : `backup_full_IraqiID_${new Date().toISOString().slice(0, 10)}.json`;
       UI.download(blob, name);
       if (kind !== 'project') { const meta = (await DB.get('meta', 'app')) || { key: 'app' }; meta.lastBackup = Date.now(); await DB.put('meta', meta); }
@@ -3065,8 +3084,8 @@ const BackupManager = {
     } catch (e) { UI.toast('فشل تصدير النسخة الاحتياطية: ' + e.message, 'error'); }
     finally { UI.busy(false); }
   },
-  async importFile() {
-    const f = (await UI.pickFiles({ accept: '.json,application/json' }))[0]; if (!f) return;
+  async importFile(file) {
+    const f = file || (await UI.pickFiles({ accept: '.json,application/json' }))[0]; if (!f) return;
     let data; try { data = JSON.parse(await f.text()); } catch (e) { return UI.toast('الملف ليس نسخة احتياطية صالحة', 'error'); }
     if (!data || data.format !== 'IraqiIDDocumentsStudioBackup') return UI.toast('صيغة النسخة الاحتياطية غير معروفة', 'error');
     if (!(await UI.confirm(`استيراد النسخة الاحتياطية؟<br>${(data.projects || []).length} مشروع • ${(data.archive || []).length} سجل أرشيف • ${(data.images || []).length} صورة.<br><span class="muted small">سيتم الدمج دون حذف أي بيانات موجودة. المشاريع المكررة تُستورد كنسخ.</span>`, { danger: false, okText: 'استيراد' }))) return;
@@ -3258,6 +3277,84 @@ const App = {
 /* ======================================================================
  *  Boot
  * ====================================================================== */
+/* Online/offline indicator. All features work without a connection. */
+const NetStatus = {
+  init() {
+    const upd = () => this.render(); window.addEventListener('online', () => { upd(); UI.toast('عاد الاتصال بالإنترنت', 'info'); });
+    window.addEventListener('offline', () => { upd(); UI.toast('لا يوجد اتصال — المنظومة تعمل محلياً بشكل كامل وبياناتك محفوظة على الجهاز', 'info', 5000); });
+    if (navigator.serviceWorker) { navigator.serviceWorker.ready.then(upd).catch(() => null); navigator.serviceWorker.addEventListener('controllerchange', upd); }
+    upd();
+  },
+  render() {
+    const el = $('#netInd'); const local = location.protocol === 'file:'; const sw = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    el.classList.remove('off', 'ready');
+    if (!navigator.onLine) { el.classList.add('off'); el.textContent = '📴 دون إنترنت — يعمل محلياً'; el.title = 'لا يوجد اتصال. كل الوظائف تعمل والبيانات تُحفظ على هذا الجهاز.'; }
+    else if (local || sw) { el.classList.add('ready'); el.textContent = '✓ جاهز دون إنترنت'; el.title = local ? 'الملف مفتوح من الجهاز مباشرة — لا يحتاج إنترنت.' : 'تم حفظ التطبيق على الجهاز ويمكن فتحه لاحقاً دون إنترنت.'; }
+    else { el.textContent = '⏳ تجهيز العمل دون إنترنت...'; el.title = 'أعد تحميل الصفحة مرة واحدة ليكتمل حفظ التطبيق على الجهاز.'; }
+  }
+};
+
+/* Automatic backup into a real folder on the device (File System Access API, Chrome/Edge on computers). */
+const LocalFolder = {
+  handle: null, active: false, timer: null, last: null, busy: false,
+  supported() { return 'showDirectoryPicker' in window; },
+  async init() {
+    if (!this.supported()) return;
+    const meta = (await DB.get('meta', 'fsdir')) || null; if (!meta || !meta.handle) return;
+    this.handle = meta.handle; this.last = meta.last || null;
+    try { const p = await this.handle.queryPermission({ mode: 'readwrite' }); this.active = p === 'granted'; } catch (e) { this.active = false; }
+    if (!this.active) UI.toast('الحفظ التلقائي في المجلد متوقف حتى تعيد تفعيله من «نسخ احتياطي».', 'warn', 6000);
+  },
+  ui() {
+    const sup = this.supported(); const has = !!this.handle;
+    $('#fsPick').classList.toggle('hidden', !sup); $('#fsPick').textContent = has ? '📁 تغيير المجلد' : '📁 اختيار مجلد للحفظ التلقائي';
+    $('#fsResume').classList.toggle('hidden', !(has && !this.active)); $('#fsNow').classList.toggle('hidden', !(has && this.active));
+    $('#fsLoad').classList.toggle('hidden', !has); $('#fsStop').classList.toggle('hidden', !has);
+    $('#fsStatus').innerHTML = !sup ? '<span class="muted">هذا المتصفح لا يدعم الحفظ المباشر في مجلد (مثل الهواتف). البيانات محفوظة داخل المتصفح على الجهاز، واستخدم «تصدير نسخة كاملة» لحفظ ملف احتياطي.</span>'
+      : !has ? '<span class="muted">لم يتم اختيار مجلد بعد.</span>'
+      : this.active ? `<span style="color:var(--success)">✓ يعمل — المجلد: <b>${esc(this.handle.name)}</b>${this.last ? ' • آخر حفظ: ' + fmtDate(this.last) : ''}</span>`
+      : `<span style="color:#92400e">⚠ يحتاج إعادة تفعيل (إذن المتصفح) — المجلد: <b>${esc(this.handle.name)}</b></span>`;
+  },
+  async pick() {
+    try { this.handle = await window.showDirectoryPicker({ id: 'iraqi-id-studio', mode: 'readwrite' }); }
+    catch (e) { return; }
+    this.active = true; await DB.put('meta', { key: 'fsdir', handle: this.handle, last: null });
+    await this.write(); this.ui();
+  },
+  async resume() {
+    if (!this.handle) return;
+    try { this.active = (await this.handle.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) { this.active = false; }
+    if (this.active) { await this.write(); UI.toast('تم تفعيل الحفظ التلقائي في المجلد', 'success'); } else UI.toast('لم يُمنح الإذن', 'warn');
+    this.ui();
+  },
+  async stop() { if (!(await UI.confirm('إيقاف الحفظ التلقائي في المجلد؟ الملف الموجود في المجلد لن يُحذف.', { danger: false, okText: 'إيقاف' }))) return; this.handle = null; this.active = false; await DB.del('meta', 'fsdir'); this.ui(); },
+  schedule() { if (!this.active) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.write(true), 4000); },
+  async write(silent) {
+    if (!this.handle || !this.active || this.busy) return; this.busy = true;
+    try {
+      const { blob } = await BackupManager.build('full', null, false);
+      const fh = await this.handle.getFileHandle('iraqi-id-studio-data.json', { create: true });
+      const w = await fh.createWritable(); await w.write(blob); await w.close();
+      this.last = Date.now(); await DB.put('meta', { key: 'fsdir', handle: this.handle, last: this.last });
+      const meta = (await DB.get('meta', 'app')) || { key: 'app' }; meta.lastBackup = this.last; await DB.put('meta', meta);
+      if (!silent) UI.toast(`تم الحفظ في المجلد «${this.handle.name}» (${fmtBytes(blob.size)})`, 'success');
+      if (UI.isOpen('mBackup')) this.ui();
+    } catch (e) { this.active = false; UI.toast('تعذر الحفظ في المجلد: ' + e.message + ' — أعد تفعيله من «نسخ احتياطي».', 'error', 6000); }
+    finally { this.busy = false; }
+  },
+  async load() {
+    if (!this.handle) return;
+    try {
+      if ((await this.handle.queryPermission({ mode: 'read' })) !== 'granted' && (await this.handle.requestPermission({ mode: 'read' })) !== 'granted') return;
+      const fh = await this.handle.getFileHandle('iraqi-id-studio-data.json'); await BackupManager.importFile(await fh.getFile());
+    } catch (e) { UI.toast('لا يوجد ملف بيانات في هذا المجلد بعد', 'warn'); }
+  },
+  bind() {
+    $('#fsPick').onclick = () => this.pick(); $('#fsResume').onclick = () => this.resume(); $('#fsNow').onclick = () => this.write();
+    $('#fsLoad').onclick = () => this.load(); $('#fsStop').onclick = () => this.stop();
+  }
+};
+
 /* Installable web app support (GitHub Pages / any HTTPS host). Inactive when opened as a local file. */
 const PWA = {
   deferred: null,
@@ -3275,7 +3372,7 @@ const PWA = {
 async function bootstrap() {
   const ok = await DB.open();
   App.bindToolbar(); App.bindSettings(); App.bindKeys(); Preview.bind(); DocumentManager.bind(); DocumentArchive.bind(); PhotoStudio.bind();
-  ImageEditor.bind(); PhotoEditor.bind(); TemplateManager.bind(); ProjectManager.bind(); BackupManager.bind(); ExportUI.bind();
+  ImageEditor.bind(); PhotoEditor.bind(); LocalFolder.bind(); TemplateManager.bind(); ProjectManager.bind(); BackupManager.bind(); ExportUI.bind();
   if (!ok) UI.toast('التخزين المحلي (IndexedDB) غير متاح في هذا المتصفح — ستعمل المنظومة دون حفظ دائم. صدّر نسخة احتياطية قبل الإغلاق.', 'error', 9000);
   await PhotoStudio.loadPresets(); PhotoStudio.renderPresetUI(); await TemplateManager.load();
   const meta = (await DB.get('meta', 'app')) || {};
@@ -3286,7 +3383,7 @@ async function bootstrap() {
   App.history.reset(JSON.stringify(App.project)); App.renderAll(); App.setSaveState('saved');
   if (p) UI.toast(`تمت استعادة آخر جلسة: «${p.name}»`, 'success'); else { await ProjectManager.save(true); UI.toast('مرحباً! ابدأ برفع صور وجه وظهر المستمسكات. كل البيانات تبقى على جهازك فقط.', 'info', 5000); }
   setTimeout(() => Preview.render(), 50);
-  StorageGuard.persist(); StorageGuard.check(); BackupManager.reminder();
+  StorageGuard.persist(); StorageGuard.check(); BackupManager.reminder(); NetStatus.init(); LocalFolder.init();
   PWA.init();
   window.__studioReady = true;
 }
